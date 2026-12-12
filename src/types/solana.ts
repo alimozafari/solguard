@@ -50,6 +50,8 @@ export interface CoinGeckoTokenIntel {
   publicNotice: string | null;
   categories: string[];
   greenTrustVenueCount: number;
+  trustDataAvailable: boolean;
+  trackedVenueCount: number;
   medianSpreadPct: number | null;
   anomalyVenueCount: number;
   topVenues: CoinGeckoVenue[];
