@@ -8,12 +8,23 @@ import type {
   TokenAccountItem,
   TokenAuditResult,
   WalletAuditResult,
+  WalletDigestSummary,
 } from '../types/solana';
+import {
+  fetchCoinGeckoTokenByMint,
+  fetchWalletCoinGeckoChanges,
+} from './coingeckoService';
 
 export const SPL_TOKEN_PROGRAM_ID = new PublicKey('TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA');
 export const TOKEN_2022_PROGRAM_ID = new PublicKey('TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb');
 export const ASSOCIATED_TOKEN_PROGRAM_ID = new PublicKey('ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL');
 export const WSOL_MINT = 'So11111111111111111111111111111111111111112';
+
+const STABLE_MINTS = new Set([
+  'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
+  'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB',
+  '2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo',
+]);
 
 export const DEFAULT_RPCS: Record<NetworkCluster, string> = {
   'mainnet-beta': 'https://solana-rpc.publicnode.com',
@@ -26,7 +37,6 @@ interface KnownTokenMeta {
   program?: 'SPL Token' | 'Token-2022';
 }
 
-// Curated high-usage Solana SPL & Token-2022 mints for deterministic ATA PDA scanning on keyless Mainnet RPCs
 export const KNOWN_SOLANA_MINTS: Record<string, KnownTokenMeta> = {
   EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v: { symbol: 'USDC', name: 'USD Coin' },
   Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB: { symbol: 'USDT', name: 'Tether USD' },
@@ -52,7 +62,6 @@ export const KNOWN_SOLANA_MINTS: Record<string, KnownTokenMeta> = {
   '3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh': { symbol: 'WBTC', name: 'Wrapped BTC (Portal)' },
   jtojtomepa8beP8AuQc6eXt5FriJwfFMwQx2v2f9mCL: { symbol: 'JTO', name: 'Jito' },
   TNSRxcUxoT9xBG3de7PiJyTDYu7kskLqcpddxnEJAS6: { symbol: 'TNSR', name: 'Tensor' },
-  CLOUDs81wcbMGP32Wqz3uK33D19E82oN8Z8rA9p8xCo: { symbol: 'CLOUD', name: 'Sanctum' },
   MEW1gQWJ3nEXg2qgERiKu7FAFj79PHvQVREQUzScPP5: { symbol: 'MEW', name: 'cat in a dogs world' },
   KMNo3nJsBXfcpJTVhZcXLW7RmTwTt4GVFE7suUBo9sS: { symbol: 'KMNO', name: 'Kamino' },
   DriFtupJYLTosbwoN8koMbEYSx54aFAVLddWsbksjwg7: { symbol: 'DRIFT', name: 'Drift' },
@@ -98,6 +107,7 @@ interface DexMarketSnapshot {
   name?: string;
   logoUrl?: string;
   priceUsd: number | null;
+  change24hPct: number | null;
   liquidityUsd: number | null;
   volume24hUsd: number | null;
   fdvUsd: number | null;
@@ -125,7 +135,6 @@ async function fetchDexMarketBatch(mints: string[]): Promise<Record<string, DexM
           );
           if (matching.length === 0) continue;
 
-          // Sort by highest USD liquidity, preferring USD stablecoin or SOL quote pools
           matching.sort((a, b) => (Number(b?.liquidity?.usd) || 0) - (Number(a?.liquidity?.usd) || 0));
           const best = matching[0];
           const totalLiq = matching.reduce((acc, p) => acc + (Number(p?.liquidity?.usd) || 0), 0);
@@ -136,6 +145,8 @@ async function fetchDexMarketBatch(mints: string[]): Promise<Record<string, DexM
             name: best?.baseToken?.name,
             logoUrl: best?.info?.imageUrl,
             priceUsd: best?.priceUsd ? Number(best.priceUsd) : null,
+            change24hPct:
+              typeof best?.priceChange?.h24 === 'number' ? Number(best.priceChange.h24) : null,
             liquidityUsd: totalLiq > 0 ? totalLiq : null,
             volume24hUsd: totalVol > 0 ? totalVol : null,
             fdvUsd: best?.fdv ? Number(best.fdv) : null,
@@ -144,22 +155,18 @@ async function fetchDexMarketBatch(mints: string[]): Promise<Record<string, DexM
           };
         }
       } catch {
-        // Non-fatal market lookup fallback
+        // Non-fatal fallback
       }
     })
   );
 
-  // Explicit 1.00 USD fallback for major regulated USD stablecoins if baseToken wasn't first in pair
-  for (const stableMint of [
-    'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
-    'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB',
-    '2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo',
-  ]) {
+  for (const stableMint of STABLE_MINTS) {
     if (unique.includes(stableMint) && !out[stableMint]?.priceUsd) {
       out[stableMint] = {
         symbol: KNOWN_SOLANA_MINTS[stableMint]?.symbol,
         name: KNOWN_SOLANA_MINTS[stableMint]?.name,
         priceUsd: 1.0,
+        change24hPct: 0,
         liquidityUsd: out[stableMint]?.liquidityUsd ?? null,
         volume24hUsd: out[stableMint]?.volume24hUsd ?? null,
         fdvUsd: out[stableMint]?.fdvUsd ?? null,
@@ -190,14 +197,7 @@ export async function fetchRpcTelemetry(
         tps = Math.round(s.numTransactions / s.samplePeriodSecs);
       }
     }
-    return {
-      endpoint,
-      cluster,
-      latencyMs,
-      slot,
-      tps,
-      healthy: true,
-    };
+    return { endpoint, cluster, latencyMs, slot, tps, healthy: true };
   } catch {
     return {
       endpoint,
@@ -232,7 +232,6 @@ export async function inspectSolanaAddress(
   const ownerProgram = acct?.owner;
   const parsedType = acct?.data?.parsed?.type;
 
-  // Auto-detect SPL Token Mint or Token-2022 Mint!
   if (
     (ownerProgram === SPL_TOKEN_PROGRAM_ID.toBase58() ||
       ownerProgram === TOKEN_2022_PROGRAM_ID.toBase58()) &&
@@ -265,64 +264,92 @@ async function inspectTokenMint(
     .map((e) => e?.extension)
     .filter((name): name is string => typeof name === 'string');
 
-  // Extract on-chain Token-2022 metadata extension if present
   const tokenMetaExt = rawExtensions.find((e) => e?.extension === 'tokenMetadata')?.state;
 
-  const marketMap = await fetchDexMarketBatch([mintStr]);
+  // Parallel fetch: CoinGecko v3 Market/OHLC/Venues + Solana DEX pool depth
+  const [cgIntel, marketMap] = await Promise.all([
+    cluster === 'mainnet-beta' ? fetchCoinGeckoTokenByMint(mintStr) : Promise.resolve(null),
+    fetchDexMarketBatch([mintStr]),
+  ]);
+
   const market = marketMap[mintStr];
   const known = KNOWN_SOLANA_MINTS[mintStr];
 
   const symbol =
-    tokenMetaExt?.symbol || market?.symbol || known?.symbol || mintStr.slice(0, 5).toUpperCase();
+    cgIntel?.symbol ||
+    tokenMetaExt?.symbol ||
+    market?.symbol ||
+    known?.symbol ||
+    mintStr.slice(0, 5).toUpperCase();
   const name =
-    tokenMetaExt?.name || market?.name || known?.name || `Solana ${program} (${mintStr.slice(0, 6)}…)`;
+    cgIntel?.name ||
+    tokenMetaExt?.name ||
+    market?.name ||
+    known?.name ||
+    `Solana ${program} (${mintStr.slice(0, 6)}…)`;
 
   let score = 100;
   const findings: SecurityCheckFinding[] = [];
+  const plainReasons: string[] = [];
 
-  // 1. Mint Authority Check
+  // 1. CoinGecko Official Warning Notice Check
+  if (cgIntel?.publicNotice) {
+    score -= 25;
+    plainReasons.push('CoinGecko displays an active contract/migration notice');
+    findings.push({
+      id: 'cg-notice',
+      title: 'CoinGecko Public Risk Notice',
+      status: 'fail',
+      badge: 'Official Alert',
+      detail: cgIntel.publicNotice.slice(0, 220),
+    });
+  }
+
+  // 2. Mint Authority Check
   if (!mintAuthority) {
     findings.push({
       id: 'mint-auth',
       title: 'Mint Authority Revoked',
       status: 'pass',
-      badge: 'Immutable Supply',
-      detail: 'No account can mint additional tokens to dilute holders.',
+      badge: 'Fixed Supply Cap',
+      detail: 'No creator or contract can print extra tokens to dilute buyers.',
     });
   } else {
-    score -= 25;
+    score -= 22;
+    plainReasons.push('Mint Authority is active (supply can be inflated)');
     findings.push({
       id: 'mint-auth',
       title: 'Mint Authority Active',
       status: 'warn',
       badge: `Active: ${mintAuthority.slice(0, 6)}…${mintAuthority.slice(-4)}`,
       detail:
-        'An authority can still mint new supply. Normal for regulated stablecoins (e.g. USDC/PYUSD), but high dilution risk for meme or community tokens.',
+        'An authority can mint new tokens. Normal for regulated stablecoins (USDC/PYUSD), but high dilution risk for community or meme tokens.',
     });
   }
 
-  // 2. Freeze Authority Check
+  // 3. Freeze Authority Check
   if (!freezeAuthority) {
     findings.push({
       id: 'freeze-auth',
       title: 'Freeze Authority Revoked',
       status: 'pass',
       badge: 'Unfreezable',
-      detail: 'No central authority can freeze holder token accounts.',
+      detail: 'Your wallet balance cannot be frozen or blacklisted by a central issuer.',
     });
   } else {
-    score -= 20;
+    score -= 18;
+    plainReasons.push('Freeze Authority can lock individual wallets');
     findings.push({
       id: 'freeze-auth',
       title: 'Freeze Authority Enabled',
       status: 'warn',
       badge: `Active: ${freezeAuthority.slice(0, 6)}…${freezeAuthority.slice(-4)}`,
       detail:
-        'The freeze authority can lock individual token accounts (standard compliance feature for regulated stablecoins, honeypot risk for unknown tokens).',
+        'The issuer can freeze holder token accounts (standard compliance control for regulated stablecoins, honeypot trap for unverified tokens).',
     });
   }
 
-  // 3. Token-2022 Extensions Audit
+  // 4. Token-2022 Extensions Audit
   if (isToken2022) {
     const hasPermanentDelegate = extensions.includes('permanentDelegate');
     const hasTransferHook = extensions.includes('transferHook');
@@ -330,75 +357,114 @@ async function inspectTokenMint(
 
     if (hasPermanentDelegate) {
       score -= 25;
+      plainReasons.push('Token-2022 permanentDelegate allows an authority to move or burn tokens from any wallet');
       findings.push({
         id: 't22-delegate',
-        title: 'Token-2022 Permanent Delegate Detected',
+        title: 'Token-2022 Permanent Delegate Enabled',
         status: 'fail',
-        badge: 'High Privilege Extension',
+        badge: 'High-Privilege Extension',
         detail:
-          'This Token-2022 mint enables permanentDelegate, granting the designated authority power to transfer or burn tokens from any holder wallet.',
+          'On-chain bytecode enables permanentDelegate, giving the designated delegate power to transfer or burn tokens from any holder account.',
       });
     }
 
     if (hasTransferHook || hasTransferFee) {
-      score -= 10;
+      score -= 8;
       findings.push({
         id: 't22-hooks',
-        title: 'Token-2022 Transfer Hook / Fee Active',
+        title: 'Token-2022 Transfer Hook / Tax Active',
         status: 'warn',
         badge: extensions.filter((e) => e === 'transferHook' || e === 'transferFeeConfig').join(', '),
-        detail:
-          'Custom logic or protocol transfer fees execute automatically on every token transfer.',
+        detail: 'Custom hook program or transfer fee executes automatically on every token swap.',
       });
     }
 
     if (!hasPermanentDelegate && !hasTransferHook && !hasTransferFee) {
       findings.push({
         id: 't22-clean',
-        title: 'Token-2022 Extensions Audited',
+        title: 'Token-2022 Extensions Clean',
         status: 'pass',
         badge: extensions.length > 0 ? `${extensions.length} benign ext` : 'Standard Token-2022',
-        detail: 'No risky Permanent Delegate or hidden transfer tax extensions found.',
+        detail: 'No Permanent Delegate or hidden transfer tax extensions detected.',
       });
     }
-  } else {
+  }
+
+  // 5. CoinGecko Market Quality, Spread & Unlock Overhang Cross-Check
+  const liq = market?.liquidityUsd ?? null;
+  if (cgIntel) {
+    if (cgIntel.greenTrustVenueCount >= 3 && (cgIntel.medianSpreadPct ?? 1) <= 0.6) {
+      findings.push({
+        id: 'cg-venues',
+        title: 'Verified CoinGecko Market Depth & Tight Spread',
+        status: 'pass',
+        badge: `${cgIntel.greenTrustVenueCount} Green-Trust Markets`,
+        detail: `Listed across verified venues on CoinGecko with a tight ${cgIntel.medianSpreadPct ?? 0.1}% median bid-ask spread.`,
+      });
+    } else if (cgIntel.greenTrustVenueCount === 0) {
+      score -= 12;
+      plainReasons.push('zero green-trust exchanges verified on CoinGecko');
+      findings.push({
+        id: 'cg-venues',
+        title: 'Limited Verified Venue Trust on CoinGecko',
+        status: 'warn',
+        badge: `${cgIntel.topVenues.length} Unverified Pools`,
+        detail: 'Few high-trust markets track this token; double-check pool slippage before swapping.',
+      });
+    }
+
+    if (cgIntel.mcapToFdvRatio !== null && cgIntel.mcapToFdvRatio < 0.35) {
+      score -= 10;
+      plainReasons.push(`only ${(cgIntel.mcapToFdvRatio * 100).toFixed(0)}% of total token supply is circulating (unlock overhang)`);
+      findings.push({
+        id: 'cg-fdv',
+        title: 'High Token Unlock Overhang (Low Circulating Ratio)',
+        status: 'warn',
+        badge: `MCap/FDV: ${(cgIntel.mcapToFdvRatio * 100).toFixed(0)}%`,
+        detail:
+          'Less than 35% of Fully Diluted Valuation is currently circulating according to CoinGecko — future vesting unlocks can pressure price.',
+      });
+    } else if (cgIntel.mcapToFdvRatio !== null && cgIntel.mcapToFdvRatio >= 0.75) {
+      findings.push({
+        id: 'cg-fdv',
+        title: 'Low Unlock Dilution Overhang',
+        status: 'pass',
+        badge: `${(cgIntel.mcapToFdvRatio * 100).toFixed(0)}% Circulating`,
+        detail: 'Majority of total token supply is already unlocked and circulating per CoinGecko.',
+      });
+    }
+  } else if (cluster === 'mainnet-beta') {
+    score -= 12;
+    plainReasons.push('not yet indexed on CoinGecko (unverified long-tail token)');
     findings.push({
-      id: 'spl-standard',
-      title: 'Classic SPL Token Standard',
-      status: 'pass',
-      badge: 'SPL Token Program',
-      detail: 'Uses standard immutable SPL Token logic without custom transfer hooks or delegates.',
+      id: 'cg-unlisted',
+      title: 'Unverified Long-Tail Token (Not Listed on CoinGecko)',
+      status: 'warn',
+      badge: 'Long-Tail Unlisted',
+      detail:
+        'This Solana mint is not yet verified on CoinGecko. Treat as high-volatility long-tail risk and verify exact contract address.',
     });
   }
 
-  // 4. DEX Liquidity Verification
-  const liq = market?.liquidityUsd ?? null;
+  // 6. On-Chain DEX Pool Liquidity Check
   if (cluster === 'mainnet-beta') {
     if (liq !== null && liq >= 100_000) {
       findings.push({
         id: 'dex-liq',
-        title: 'Deep On-Chain DEX Liquidity',
+        title: 'Healthy On-Chain Solana DEX Pool Depth',
         status: 'pass',
-        badge: `$${(liq / 1_000_000).toFixed(2)}M Liquidity`,
-        detail: `Verified across ${market?.pairCount || 1} active Solana DEX pools (top venue: ${market?.topDexName || 'Solana DEX'}).`,
+        badge: `$${(liq / 1_000_000).toFixed(2)}M Pool Depth`,
+        detail: `Active liquidity across ${market?.pairCount || 1} Solana DEX pool(s) (primary: ${market?.topDexName || 'Solana DEX'}).`,
       });
     } else if (liq !== null && liq > 0) {
       score -= 15;
+      plainReasons.push(`thin Solana DEX pool depth ($${Math.round(liq).toLocaleString()})`);
       findings.push({
         id: 'dex-liq',
-        title: 'Thin DEX Pool Liquidity',
+        title: 'Thin Solana DEX Liquidity Pool',
         status: 'warn',
-        badge: `$${liq.toLocaleString()} Liquidity`,
-        detail: 'Low pool liquidity can cause severe slippage or exit risk.',
-      });
-    } else if (!known) {
-      score -= 15;
-      findings.push({
-        id: 'dex-liq',
-        title: 'No Verified DEX Liquidity Found',
-        status: 'warn',
-        badge: 'Unlisted / Low Liquidity',
-        detail: 'No active Solana DEX liquidity pools returned by market indexers.',
+        badge: `$${Math.round(liq).toLocaleString()} Liquidity`,
+        detail: 'Small pool reserves mean even modest market orders will suffer heavy slippage.',
       });
     }
   }
@@ -407,28 +473,45 @@ async function inspectTokenMint(
   const verdict: TokenAuditResult['verdict'] =
     score >= 80 ? 'LOW RISK' : score >= 50 ? 'MODERATE CAUTION' : 'HIGH RISK';
 
+  const priceDisplay = cgIntel?.priceUsd ?? market?.priceUsd ?? null;
+  const volDisplay = cgIntel?.volume24hUsd ?? market?.volume24hUsd ?? null;
+  const fdvDisplay = cgIntel?.fdvUsd ?? market?.fdvUsd ?? null;
+
+  const plainEnglishVerdict =
+    verdict === 'LOW RISK'
+      ? `Clear to trade (${score}/100): ${name} (${symbol}) has clean Solana mint permissions (revoked mint/freeze authorities) backed by ${
+          cgIntel
+            ? `${cgIntel.greenTrustVenueCount} CoinGecko green-trust venues and tight ${cgIntel.medianSpreadPct ?? 0.1}% spread`
+            : 'verified on-chain DEX liquidity'
+        }.`
+      : `Caution before swapping (${score}/100): While ${symbol} trades ${
+          volDisplay ? `$${(volDisplay / 1_000_000).toFixed(2)}M in 24h volume` : 'on Solana'
+        }, our cross-audit flagged: ${plainReasons.join('; ')}.`;
+
   return {
     kind: 'token',
     mint: mintStr,
     cluster,
     symbol,
     name,
-    logoUrl: market?.logoUrl,
+    logoUrl: cgIntel?.imageUrl || market?.logoUrl,
     program,
     decimals,
     uiSupply,
     mintAuthority,
     freezeAuthority,
     extensions,
-    priceUsd: market?.priceUsd ?? null,
+    priceUsd: priceDisplay,
     liquidityUsd: liq,
-    volume24hUsd: market?.volume24hUsd ?? null,
-    fdvUsd: market?.fdvUsd ?? null,
+    volume24hUsd: volDisplay,
+    fdvUsd: fdvDisplay,
     dexPairCount: market?.pairCount ?? 0,
     topDexName: market?.topDexName ?? null,
     securityScore: score,
     verdict,
+    plainEnglishVerdict,
     findings,
+    coingecko: cgIntel,
     scannedAt: new Date().toLocaleTimeString(),
   };
 }
@@ -449,7 +532,6 @@ async function discoverWalletTokenAccounts(
 }> {
   const ownerStr = owner.toBase58();
 
-  // Attempt 1: Full owner-indexed RPC scan across BOTH SPL Token and Token-2022
   try {
     const [splResp, t22Resp] = await Promise.all([
       rpcCall<{ value: any[] }>(endpoint, 'getTokenAccountsByOwner', [
@@ -477,18 +559,10 @@ async function discoverWalletTokenAccounts(
       })),
     ];
 
-    return {
-      accounts: combined,
-      discoveryMode: 'Full Owner Index Scan',
-    };
+    return { accounts: combined, discoveryMode: 'Full Owner Index Scan' };
   } catch {
-    // Attempt 2 (Keyless Public Mainnet RPC Fallback!):
-    // Public nodes block getTokenAccountsByOwner (-32602 / 403) and cap getMultipleAccounts to 5 pubkeys/call.
-    // We deterministically derive Associated Token Account (ATA) PDAs for top SPL + Token-2022 mints
-    // AND inspect recent transactions to extract any extra mints the wallet touched!
     const candidateMints = new Set<string>(Object.keys(KNOWN_SOLANA_MINTS));
 
-    // Sample up to 4 recent transactions in parallel to discover custom mints touched by this wallet
     const sampleSigs = recentSigs.slice(0, 4).map((s) => s.signature).filter(Boolean);
     const txResults = await Promise.all(
       sampleSigs.map((sig) =>
@@ -535,11 +609,10 @@ async function discoverWalletTokenAccounts(
           }
         }
       } catch {
-        // Ignore invalid mint string
+        // ignore invalid mint
       }
     }
 
-    // Query getMultipleAccounts in chunks of 5 (compatible with strict public Mainnet RPC batch limits)
     const chunks = chunkArray(candidateAtas, 5);
     const discovered: RawDiscoveredAccount[] = [];
 
@@ -562,7 +635,7 @@ async function discoverWalletTokenAccounts(
             }
           });
         } catch {
-          // Skip failed chunk gracefully
+          // skip failed chunk
         }
       })
     );
@@ -601,8 +674,17 @@ async function inspectWallet(
       ...rawAccounts.map((a) => a.account?.data?.parsed?.info?.mint).filter(Boolean),
     ])
   );
-  const marketMap = await fetchDexMarketBatch(allMints);
-  const solUsdPrice = marketMap[WSOL_MINT]?.priceUsd || 0;
+
+  // Enrich wallet holdings simultaneously via CoinGecko Market Changes + Solana DEX fallback
+  const [cgChangesMap, marketMap] = await Promise.all([
+    fetchWalletCoinGeckoChanges(allMints),
+    fetchDexMarketBatch(allMints),
+  ]);
+
+  const solCg = cgChangesMap[WSOL_MINT];
+  const solUsdPrice = solCg?.priceUsd || marketMap[WSOL_MINT]?.priceUsd || 0;
+  const solChange24hPct = solCg?.change24hPct ?? marketMap[WSOL_MINT]?.change24hPct ?? null;
+  const solChange7dPct = solCg?.change7dPct ?? null;
   const solUsdValue = solBalance * solUsdPrice;
 
   const tokenAccounts: TokenAccountItem[] = rawAccounts.map((item) => {
@@ -619,18 +701,33 @@ async function inspectWallet(
     const isCloseableEmpty = isZero && state !== 'frozen';
 
     const known = KNOWN_SOLANA_MINTS[mint];
+    const cg = cgChangesMap[mint];
     const market = marketMap[mint];
-    const symbol = market?.symbol || known?.symbol || `${mint.slice(0, 4)}…${mint.slice(-3)}`;
-    const name = market?.name || known?.name || `${item.program} Asset`;
-    const usdPrice = market?.priceUsd ?? null;
+
+    const symbol =
+      cg?.symbol || market?.symbol || known?.symbol || `${mint.slice(0, 4)}…${mint.slice(-3)}`;
+    const name = cg?.name || market?.name || known?.name || `${item.program} Asset`;
+    const usdPrice = cg?.priceUsd ?? market?.priceUsd ?? null;
     const usdValue = usdPrice !== null && uiAmount > 0 ? uiAmount * usdPrice : null;
+
+    const change24hPct = cg?.change24hPct ?? market?.change24hPct ?? null;
+    const change7dPct = cg?.change7dPct ?? null;
+
+    const pnl24hUsd =
+      usdValue !== null && change24hPct !== null
+        ? usdValue - usdValue / (1 + change24hPct / 100)
+        : null;
+    const pnl7dUsd =
+      usdValue !== null && change7dPct !== null
+        ? usdValue - usdValue / (1 + change7dPct / 100)
+        : null;
 
     return {
       pubkey: item.pubkey,
       mint,
       symbol,
       name,
-      logoUrl: market?.logoUrl,
+      logoUrl: cg?.image || market?.logoUrl,
       program: item.program,
       uiAmount,
       rawAmount,
@@ -641,10 +738,13 @@ async function inspectWallet(
       isCloseableEmpty,
       usdPrice,
       usdValue,
+      change24hPct,
+      change7dPct,
+      pnl24hUsd,
+      pnl7dUsd,
     };
   });
 
-  // Sort: closeable empty accounts & highest USD holdings clearly accessible
   tokenAccounts.sort((a, b) => {
     if (a.isCloseableEmpty !== b.isCloseableEmpty) return a.isCloseableEmpty ? -1 : 1;
     return (b.usdValue || 0) - (a.usdValue || 0);
@@ -663,7 +763,70 @@ async function inspectWallet(
   const tokensUsdTotal = tokenAccounts.reduce((acc, t) => acc + (t.usdValue || 0), 0);
   const totalPortfolioUsd = solUsdValue + tokensUsdTotal;
 
-  // Wallet Hygiene Score: penalizes bloated closeable empty accounts & frozen dust accounts
+  // Weekly & 24h Wallet Digest powered by CoinGecko Market Data
+  const solPnl24h =
+    solChange24hPct !== null ? solUsdValue - solUsdValue / (1 + solChange24hPct / 100) : 0;
+  const solPnl7d =
+    solChange7dPct !== null ? solUsdValue - solUsdValue / (1 + solChange7dPct / 100) : 0;
+
+  const tokensPnl24h = tokenAccounts.reduce((acc, t) => acc + (t.pnl24hUsd || 0), 0);
+  const tokensPnl7d = tokenAccounts.reduce((acc, t) => acc + (t.pnl7dUsd || 0), 0);
+
+  const portfolioPnl24hUsd = solPnl24h + tokensPnl24h;
+  const portfolioPnl7dUsd = solPnl7d + tokensPnl7d;
+  const base24h = totalPortfolioUsd - portfolioPnl24hUsd;
+  const base7d = totalPortfolioUsd - portfolioPnl7dUsd;
+
+  const portfolioPnl24hPct = base24h > 0 ? (portfolioPnl24hUsd / base24h) * 100 : 0;
+  const portfolioPnl7dPct = base7d > 0 ? (portfolioPnl7dUsd / base7d) * 100 : 0;
+
+  // Identify top mover across holdings > $5
+  const significantHoldings: { symbol: string; pct7d: number }[] = [];
+  if (solUsdValue > 5 && solChange7dPct !== null) {
+    significantHoldings.push({ symbol: 'SOL', pct7d: solChange7dPct });
+  }
+  for (const t of tokenAccounts) {
+    if ((t.usdValue || 0) > 5 && t.change7dPct !== null) {
+      significantHoldings.push({ symbol: t.symbol, pct7d: t.change7dPct });
+    }
+  }
+  significantHoldings.sort((a, b) => Math.abs(b.pct7d) - Math.abs(a.pct7d));
+  const topMover = significantHoldings[0] || null;
+
+  const stableUsd = tokenAccounts
+    .filter((t) => STABLE_MINTS.has(t.mint))
+    .reduce((acc, t) => acc + (t.usdValue || 0), 0);
+  const altUsd = Math.max(0, tokensUsdTotal - stableUsd);
+
+  const solSharePct = totalPortfolioUsd > 0 ? (solUsdValue / totalPortfolioUsd) * 100 : 0;
+  const stableSharePct = totalPortfolioUsd > 0 ? (stableUsd / totalPortfolioUsd) * 100 : 0;
+  const altSharePct = totalPortfolioUsd > 0 ? (altUsd / totalPortfolioUsd) * 100 : 0;
+
+  const dirWord = portfolioPnl7dUsd >= 0 ? 'up' : 'down';
+  const sign7d = portfolioPnl7dUsd >= 0 ? '+' : '-';
+  const plainEnglishSummary = `Weekly Wallet Digest: Total holdings worth $${totalPortfolioUsd.toLocaleString(undefined, { maximumFractionDigits: 2 })} (${dirWord} ${sign7d}$${Math.abs(portfolioPnl7dUsd).toLocaleString(undefined, { maximumFractionDigits: 2 })} / ${portfolioPnl7dPct >= 0 ? '+' : ''}${portfolioPnl7dPct.toFixed(2)}% over 7d via CoinGecko)${
+    topMover
+      ? `, led by ${topMover.symbol} (${topMover.pct7d >= 0 ? '+' : ''}${topMover.pct7d.toFixed(1)}% 7d)`
+      : ''
+  }. ${
+    emptyCloseableCount > 0
+      ? `You also have +${reclaimableSol.toFixed(5)} SOL ($${reclaimableUsd.toFixed(2)}) in locked rent ready to reclaim from ${emptyCloseableCount} empty token account(s).`
+      : 'Zero unused token accounts locking rent!'
+  }`;
+
+  const digest: WalletDigestSummary = {
+    plainEnglishSummary,
+    portfolioPnl24hUsd,
+    portfolioPnl24hPct,
+    portfolioPnl7dUsd,
+    portfolioPnl7dPct,
+    topMoverSymbol: topMover?.symbol ?? null,
+    topMover7dPct: topMover?.pct7d ?? null,
+    solSharePct,
+    stableSharePct,
+    altSharePct,
+  };
+
   let hygieneScore = 100 - emptyCloseableCount * 6 - frozenEmptyCount * 10;
   hygieneScore = Math.max(35, Math.min(100, hygieneScore));
 
@@ -680,7 +843,7 @@ async function inspectWallet(
     closeableList.length > 0
       ? [
           `# Safe Local Solana CLI Rent Recovery (${closeableList.length} empty account${closeableList.length > 1 ? 's' : ''} = ~${reclaimableSol.toFixed(5)} SOL)`,
-          `# Never paste your seed phrase into closed-source websites! Run locally with official spl-token CLI:`,
+          `# Run locally with official spl-token CLI — never share your seed phrase:`,
           ...closeableList.map((acct) => {
             const progFlag =
               acct.program === 'Token-2022'
@@ -693,7 +856,7 @@ async function inspectWallet(
 
   const tsCleanupScript = [
     `// Safe Batch Close via @solana/web3.js + @solana/spl-token (Max 20 instructions/tx for 1232-byte MTU)`,
-    `import { Connection, PublicKey, Transaction } from '@solana/web3.js';`,
+    `import { PublicKey, Transaction } from '@solana/web3.js';`,
     `import { createCloseAccountInstruction, TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID } from '@solana/spl-token';`,
     ``,
     `const owner = new PublicKey('${address}');`,
@@ -709,7 +872,7 @@ async function inspectWallet(
     `  for (const item of emptyAccounts.slice(0, 20)) {`,
     `    tx.add(createCloseAccountInstruction(`,
     `      new PublicKey(item.pubkey),`,
-    `      owner, // Rent lamports returned directly to owner`,
+    `      owner,`,
     `      owner,`,
     `      [],`,
     `      item.is2022 ? TOKEN_2022_PROGRAM_ID : TOKEN_PROGRAM_ID`,
@@ -726,6 +889,8 @@ async function inspectWallet(
     discoveryMode,
     solBalance,
     solUsdPrice,
+    solChange24hPct,
+    solChange7dPct,
     solUsdValue,
     tokenAccounts,
     activeHoldingsCount,
@@ -736,6 +901,7 @@ async function inspectWallet(
     reclaimableUsd,
     totalPortfolioUsd,
     hygieneScore,
+    digest,
     recentTxs,
     cliCleanupScript,
     tsCleanupScript,
