@@ -9,6 +9,7 @@ import {
   Copy,
   Cpu,
   ExternalLink,
+  Info,
   KeyRound,
   Layers,
   Loader2,
@@ -57,7 +58,7 @@ const PRESETS = [
   },
   {
     label: 'BONK',
-    tag: 'Pre-Swap Check (95+)',
+    tag: 'Official Notice Check',
     address: 'DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263',
   },
   {
@@ -1265,7 +1266,11 @@ function TokenAuditView({
           </div>
           <div className="stat-value mono">{formatUsd(data.volume24hUsd)}</div>
           <div className="stat-sub">
-            {cg ? `${cg.greenTrustVenueCount} green-trust CG venues` : `${data.decimals} decimals`}
+            {cg
+              ? cg.trustDataAvailable
+                ? `${cg.greenTrustVenueCount} green-trust CG venues`
+                : `${cg.trackedVenueCount} CoinGecko-tracked venues`
+              : `${data.decimals} decimals`}
           </div>
         </div>
       </div>
@@ -1360,7 +1365,7 @@ function TokenAuditView({
                   marginBottom: 8,
                 }}
               >
-                TOP VERIFIED COINGECKO TRADING VENUES
+                TOP COINGECKO-TRACKED TRADING VENUES
               </div>
               <div className="data-table-wrap">
                 <table className="data-table" style={{ fontSize: 12.5 }}>
@@ -1383,17 +1388,21 @@ function TokenAuditView({
                           {v.spreadPct !== null ? `${v.spreadPct}%` : '—'}
                         </td>
                         <td>
-                          <span
-                            className={`badge-pill ${
-                              v.trustScore === 'green'
-                                ? ''
-                                : v.trustScore === 'yellow'
-                                  ? 'amber'
-                                  : 'danger'
-                            }`}
-                          >
-                            {v.trustScore}
-                          </span>
+                          {v.trustScore === 'unknown' ? (
+                            <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>n/a</span>
+                          ) : (
+                            <span
+                              className={`badge-pill ${
+                                v.trustScore === 'green'
+                                  ? ''
+                                  : v.trustScore === 'yellow'
+                                    ? 'amber'
+                                    : 'danger'
+                              }`}
+                            >
+                              {v.trustScore}
+                            </span>
+                          )}
                         </td>
                       </tr>
                     ))}
@@ -1422,6 +1431,8 @@ function TokenAuditView({
                   <CheckCircle2 size={19} color="#14f195" style={{ marginTop: 2, flexShrink: 0 }} />
                 ) : f.status === 'fail' ? (
                   <XCircle size={19} color="#ef4444" style={{ marginTop: 2, flexShrink: 0 }} />
+                ) : f.status === 'info' ? (
+                  <Info size={19} color="#c49bff" style={{ marginTop: 2, flexShrink: 0 }} />
                 ) : (
                   <AlertTriangle
                     size={19}
@@ -1436,7 +1447,13 @@ function TokenAuditView({
               </div>
               <span
                 className={`badge-pill ${
-                  f.status === 'pass' ? '' : f.status === 'fail' ? 'danger' : 'amber'
+                  f.status === 'pass'
+                    ? ''
+                    : f.status === 'fail'
+                      ? 'danger'
+                      : f.status === 'info'
+                        ? 'purple'
+                        : 'amber'
                 }`}
                 style={{ whiteSpace: 'nowrap' }}
               >
