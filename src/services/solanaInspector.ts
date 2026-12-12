@@ -292,16 +292,18 @@ async function inspectTokenMint(
   const findings: SecurityCheckFinding[] = [];
   const plainReasons: string[] = [];
 
-  // 1. CoinGecko Official Warning Notice Check
+  // 1. CoinGecko Official Public Notice Check (surface the real notice text, not a generic label)
   if (cgIntel?.publicNotice) {
     score -= 25;
-    plainReasons.push('CoinGecko displays an active contract/migration notice');
+    const noticeText = cgIntel.publicNotice.replace(/\s+/g, ' ').trim();
+    const shortNotice = noticeText.length > 140 ? `${noticeText.slice(0, 137)}…` : noticeText;
+    plainReasons.push(`CoinGecko has posted an official notice: "${shortNotice}"`);
     findings.push({
       id: 'cg-notice',
-      title: 'CoinGecko Public Risk Notice',
+      title: 'Official CoinGecko Notice',
       status: 'fail',
-      badge: 'Official Alert',
-      detail: cgIntel.publicNotice.slice(0, 220),
+      badge: 'Read Before Buying',
+      detail: noticeText.slice(0, 260),
     });
   }
 
@@ -393,23 +395,36 @@ async function inspectTokenMint(
   // 5. CoinGecko Market Quality, Spread & Unlock Overhang Cross-Check
   const liq = market?.liquidityUsd ?? null;
   if (cgIntel) {
-    if (cgIntel.greenTrustVenueCount >= 3 && (cgIntel.medianSpreadPct ?? 1) <= 0.6) {
+    if (cgIntel.trustDataAvailable) {
+      if (cgIntel.greenTrustVenueCount >= 3 && (cgIntel.medianSpreadPct ?? 1) <= 0.6) {
+        findings.push({
+          id: 'cg-venues',
+          title: 'Verified CoinGecko Market Depth & Tight Spread',
+          status: 'pass',
+          badge: `${cgIntel.greenTrustVenueCount} Green-Trust Markets`,
+          detail: `Listed across verified venues on CoinGecko with a tight ${cgIntel.medianSpreadPct ?? 0.1}% median bid-ask spread.`,
+        });
+      } else if (cgIntel.greenTrustVenueCount === 0) {
+        score -= 12;
+        plainReasons.push('zero green-trust exchanges verified on CoinGecko');
+        findings.push({
+          id: 'cg-venues',
+          title: 'Limited Verified Venue Trust on CoinGecko',
+          status: 'warn',
+          badge: `${cgIntel.trackedVenueCount} Unverified Venues`,
+          detail: 'Few high-trust markets track this token; double-check pool slippage before swapping.',
+        });
+      }
+    } else if (cgIntel.trackedVenueCount > 0) {
+      // Trust scores not provided on the keyless tier: report venue coverage + spread factually, no penalty
       findings.push({
         id: 'cg-venues',
-        title: 'Verified CoinGecko Market Depth & Tight Spread',
-        status: 'pass',
-        badge: `${cgIntel.greenTrustVenueCount} Green-Trust Markets`,
-        detail: `Listed across verified venues on CoinGecko with a tight ${cgIntel.medianSpreadPct ?? 0.1}% median bid-ask spread.`,
-      });
-    } else if (cgIntel.greenTrustVenueCount === 0) {
-      score -= 12;
-      plainReasons.push('zero green-trust exchanges verified on CoinGecko');
-      findings.push({
-        id: 'cg-venues',
-        title: 'Limited Verified Venue Trust on CoinGecko',
-        status: 'warn',
-        badge: `${cgIntel.topVenues.length} Unverified Pools`,
-        detail: 'Few high-trust markets track this token; double-check pool slippage before swapping.',
+        title: 'CoinGecko Market Coverage',
+        status: 'info',
+        badge: `${cgIntel.trackedVenueCount} Tracked Venues`,
+        detail: `CoinGecko tracks ${cgIntel.trackedVenueCount} active markets for this token${
+          cgIntel.medianSpreadPct !== null ? ` with a ${cgIntel.medianSpreadPct}% median bid-ask spread` : ''
+        }. Venue trust scores are not provided on the public API tier, so they are not scored.`,
       });
     }
 
@@ -423,6 +438,14 @@ async function inspectTokenMint(
         badge: `MCap/FDV: ${(cgIntel.mcapToFdvRatio * 100).toFixed(0)}%`,
         detail:
           'Less than 35% of Fully Diluted Valuation is currently circulating according to CoinGecko — future vesting unlocks can pressure price.',
+      });
+    } else if (cgIntel.mcapToFdvRatio !== null && cgIntel.mcapToFdvRatio < 0.75) {
+      findings.push({
+        id: 'cg-fdv',
+        title: 'Partial Supply Unlocked',
+        status: 'info',
+        badge: `${(cgIntel.mcapToFdvRatio * 100).toFixed(0)}% Circulating`,
+        detail: `About ${(cgIntel.mcapToFdvRatio * 100).toFixed(0)}% of total supply is circulating per CoinGecko (MCap/FDV). Remaining tokens may unlock over time — check the project's vesting schedule.`,
       });
     } else if (cgIntel.mcapToFdvRatio !== null && cgIntel.mcapToFdvRatio >= 0.75) {
       findings.push({
@@ -480,13 +503,15 @@ async function inspectTokenMint(
   const plainEnglishVerdict =
     verdict === 'LOW RISK'
       ? `Clear to trade (${score}/100): ${name} (${symbol}) has clean Solana mint permissions (revoked mint/freeze authorities) backed by ${
-          cgIntel
-            ? `${cgIntel.greenTrustVenueCount} CoinGecko green-trust venues and tight ${cgIntel.medianSpreadPct ?? 0.1}% spread`
+          cgIntel && cgIntel.trackedVenueCount > 0
+            ? `${cgIntel.trackedVenueCount} CoinGecko-tracked markets${
+                cgIntel.medianSpreadPct !== null ? ` and a ${cgIntel.medianSpreadPct}% median spread` : ''
+              }`
             : 'verified on-chain DEX liquidity'
         }.`
-      : `Caution before swapping (${score}/100): While ${symbol} trades ${
+      : `Caution before swapping (${score}/100): ${symbol} trades ${
           volDisplay ? `$${(volDisplay / 1_000_000).toFixed(2)}M in 24h volume` : 'on Solana'
-        }, our cross-audit flagged: ${plainReasons.join('; ')}.`;
+        }, but our cross-audit flagged: ${plainReasons.join('; ')}.`;
 
   return {
     kind: 'token',

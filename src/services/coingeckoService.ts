@@ -159,6 +159,11 @@ export async function fetchCoinGeckoTokenByMint(
       (a, b) => (Number(b?.converted_volume?.usd) || 0) - (Number(a?.converted_volume?.usd) || 0)
     );
 
+    // Keyless public API returns trust_score: null for every ticker — treat null as "not provided", never as "untrusted"
+    const trustDataAvailable = validTickers.some(
+      (t) => t?.trust_score === 'green' || t?.trust_score === 'yellow' || t?.trust_score === 'red'
+    );
+    const trackedVenueCount = validTickers.length;
     const greenTrustVenueCount = validTickers.filter((t) => t?.trust_score === 'green').length;
     const anomalyVenueCount = validTickers.filter((t) => Boolean(t?.is_anomaly)).length;
 
@@ -237,6 +242,8 @@ export async function fetchCoinGeckoTokenByMint(
           : null,
       categories: Array.isArray(coin?.categories) ? coin.categories.filter(Boolean).slice(0, 4) : [],
       greenTrustVenueCount,
+      trustDataAvailable,
+      trackedVenueCount,
       medianSpreadPct,
       anomalyVenueCount,
       topVenues,
@@ -245,6 +252,50 @@ export async function fetchCoinGeckoTokenByMint(
       volatility7dPct,
     };
   } catch {
+    // Graceful CoinGecko rate-limit fallback: reuse already-cached CoinGecko Solana ecosystem batch data
+    // so rapid clicking across presets never falsely labels a CoinGecko-listed token as "unlisted"
+    const knownId = MINT_TO_CG_ID[mint];
+    if (knownId) {
+      const radar = await fetchSolanaEcosystemRadar();
+      const hit = radar.find((r) => r.cgId === knownId);
+      if (hit) {
+        const ratio =
+          hit.marketCap > 0 && hit.fdv && hit.fdv > 0
+            ? Number((hit.marketCap / hit.fdv).toFixed(3))
+            : null;
+        return {
+          cgId: hit.cgId,
+          symbol: hit.symbol,
+          name: hit.name,
+          imageUrl: hit.image || undefined,
+          priceUsd: hit.currentPrice,
+          marketCapUsd: hit.marketCap || null,
+          marketCapRank: null,
+          fdvUsd: hit.fdv,
+          mcapToFdvRatio: ratio,
+          volume24hUsd: hit.totalVolume || null,
+          high24hUsd: null,
+          low24hUsd: null,
+          change24hPct: hit.change24hPct,
+          change7dPct: hit.change7dPct,
+          change30dPct: null,
+          athUsd: null,
+          athChangePct: hit.athChangePct,
+          genesisDate: null,
+          publicNotice: null,
+          categories: ['Solana Ecosystem'],
+          greenTrustVenueCount: 0,
+          trustDataAvailable: false,
+          trackedVenueCount: 1,
+          medianSpreadPct: null,
+          anomalyVenueCount: 0,
+          topVenues: [],
+          sparkline7d: hit.sparkline7d,
+          ohlc7d: [],
+          volatility7dPct: computeVolatilityPct(hit.sparkline7d),
+        };
+      }
+    }
     return null;
   }
 }
