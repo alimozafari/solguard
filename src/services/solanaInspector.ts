@@ -593,7 +593,7 @@ async function discoverWalletTokenAccounts(
       sampleSigs.map((sig) =>
         rpcCall<any>(endpoint, 'getTransaction', [
           sig,
-          { encoding: 'jsonParsed', maxSupportedTransactionVersion: 0 },
+          { encoding: 'jsonParsed', maxSupportedTransactionVersion: 1 },
         ]).catch(() => null)
       )
     );
